@@ -265,15 +265,23 @@ test('Tunnel: active local connection is counted once after error and close', as
   });
   const socket = net.connect(port, '127.0.0.1');
   const otherSocket = net.connect(port, '127.0.0.1');
+  let oneActive!: Promise<void>;
   try {
     await Promise.all([once(socket, 'connect'), once(otherSocket, 'connect')]);
     await bothConnected;
     assert.equal(tunnel.getStats().activeConnections, 2);
     assert.equal(forwarded.length, 2);
     const first = await acceptedSocket;
+    oneActive = new Promise<void>(resolve => {
+      tunnel.on('connection', (counts: { active: number }) => {
+        if (counts.active === 1) resolve();
+      });
+    });
     first.emit('error', new Error('connection reset'));
     forwarded[0](new Error('forward refused'));
     await once(socket, 'close');
+    // The client-side close can race the server-side socket close that decrements the count.
+    await oneActive;
     assert.equal(tunnel.getStats().activeConnections, 1);
     assert.equal(tunnel.getStats().totalConnections, 2);
   } finally {
@@ -332,8 +340,15 @@ test('Tunnel: local forwarding closes its socket when the SSH channel fails', as
     await once(socket, 'connect');
     await channelReady;
     const closed = new Promise<void>(resolve => socket.once('close', () => resolve()));
+    const zeroActive = new Promise<void>(resolve => {
+      tunnel.on('connection', (counts: { active: number }) => {
+        if (counts.active === 0) resolve();
+      });
+    });
     channel.emit('error', new Error('SSH channel closed'));
     await closed;
+    // The client-side close can race the server-side socket close that decrements the count.
+    await zeroActive;
     assert.equal(tunnel.getStats().activeConnections, 0);
   } finally {
     socket.destroy();
