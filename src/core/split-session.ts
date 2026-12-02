@@ -28,10 +28,13 @@ export class SplitSession {
   private attached = false;
   private isDestroyed = false;
   private enteredAltScreen = false;
+  /** Whether the host terminal implements DECLRMM/DECSLRM (left/right margins). */
+  private readonly decslrm: boolean;
 
   constructor(client: Client, options: SplitSessionOptions = {}) {
     this.client = client;
     this.toggleHotkey = options.toggleHotkey || 'f2';
+    this.decslrm = decslrmSupported();
 
     const totalCols = process.stdout.columns || 80;
     this.sidebarWidth = options.sidebarWidth || 34;
@@ -236,6 +239,9 @@ export class SplitSession {
 
   private enableTerminalMargins(): void {
     if (!process.stdout.isTTY) return;
+    // Terminals without DECLRMM ignore the margin sequence and parse `CSI Pl ; Pr s`
+    // as save-cursor; DECSTBM (`CSI r`) would still home the cursor, so skip both.
+    if (!this.decslrm) return;
     const totalCols = process.stdout.columns || 80;
     const totalRows = process.stdout.rows || 24;
     const leftCols = this.computeShellCols(totalCols);
@@ -245,6 +251,7 @@ export class SplitSession {
 
   private disableTerminalMargins(): void {
     if (!process.stdout.isTTY) return;
+    if (!this.decslrm) return;
     // DECLRMM disable (\x1b[?69l), reset scrolling region (\x1b[r)
     process.stdout.write(`\x1b[?69l\x1b[r`);
   }
@@ -275,7 +282,7 @@ export class SplitSession {
     // 1. Save cursor & hide cursor while updating sidebar
     buf += '\x1b7\x1b[?25l';
     // 2. Temporarily disable horizontal margin so cursor can move outside leftCols
-    buf += '\x1b[?69l';
+    if (this.decslrm) buf += '\x1b[?69l';
     // 3. Temporarily disable auto-wrap mode (DECAWM) to guarantee zero wrap-around to column 1
     buf += '\x1b[?7l';
 
@@ -287,11 +294,36 @@ export class SplitSession {
 
     // 4. Re-enable auto-wrap mode for shell
     buf += '\x1b[?7h';
-    // 5. Re-enable horizontal margin for shell
-    buf += `\x1b[?69h\x1b[1;${totalRows}r\x1b[1;${leftCols}s`;
+    // 5. Re-enable horizontal margin for shell. Skipped without DECLRMM: CSI r homes
+    //    the cursor and CSI Pl ; Pr s is parsed as save-cursor, so ESC8 would restore
+    //    the home position and strand the shell cursor at the top-left corner.
+    if (this.decslrm) buf += `\x1b[?69h\x1b[1;${totalRows}r\x1b[1;${leftCols}s`;
     // 6. Restore cursor & show cursor
     buf += '\x1b8\x1b[?25h';
 
     stdout.write(buf);
   }
+}
+
+/**
+ * DECLRMM (left/right margins: `CSI ? 69 h` + DECSLRM `CSI Pl ; Pr s`) is only
+ * implemented by a handful of terminals. Elsewhere `CSI Pl ; Pr s` is parsed as
+ * SCP (save cursor), and re-asserting the margin right after DECSTBM (which homes
+ * the cursor) makes the following DECRC restore the top-left corner — the sidebar
+ * refresh then yanks the shell cursor home on every poll tick.
+ *
+ * Default to unsupported; opt in with SSHX_DECSLRM=1 when the terminal supports it.
+ */
+function decslrmSupported(): boolean {
+  const override = process.env.SSHX_DECSLRM;
+  if (override === '1') return true;
+  if (override === '0') return false;
+
+  const program = (process.env.TERM_PROGRAM || '').toLowerCase();
+  if (program) {
+    return ['kitty', 'wezterm', 'ghostty', 'contour'].includes(program);
+  }
+
+  const term = (process.env.TERM || '').toLowerCase();
+  return term.includes('kitty') || term.includes('wezterm') || term.includes('ghostty');
 }

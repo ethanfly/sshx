@@ -137,6 +137,61 @@ test('SplitSession: toggleHotkey f2+ctrl-o allows Ctrl+O to toggle sidebar', asy
   }
 });
 
+test('SplitSession: sidebar redraw never homes the cursor on terminals without DECLRMM', async (context) => {
+  const input = Object.assign(new EventEmitter(), { isTTY: true, setRawMode() {}, pause() {}, resume() {} });
+  context.mock.getter(process, 'stdin', () => input as unknown as typeof process.stdin);
+  const previous = process.env.SSHX_DECSLRM;
+
+  async function firstFrame(decslrm: '0' | '1'): Promise<string> {
+    process.env.SSHX_DECSLRM = decslrm;
+    const writes: string[] = [];
+    const output = Object.assign(new EventEmitter(), {
+      isTTY: true,
+      columns: 110,
+      rows: 30,
+      write(text: string) {
+        writes.push(text);
+        return true;
+      }
+    });
+    context.mock.getter(process, 'stdout', () => output as unknown as typeof process.stdout);
+    const channel = mockChannel();
+    const session = new SplitSession(Object.assign(new EventEmitter(), {
+      exec(_command: string, _options: unknown, callback: (error: Error) => void) {
+        callback(new Error('metrics unavailable'));
+      },
+      shell(_options: unknown, callback: (error: undefined, channel: ReturnType<typeof mockChannel>) => void) {
+        callback(undefined, channel);
+      }
+    }) as any);
+    try {
+      await session.start();
+      session.attachToLocalProcess();
+      return writes.join('');
+    } finally {
+      channel.emit('close');
+    }
+  }
+
+  try {
+    const plain = await firstFrame('0');
+    assert.ok(plain.includes('\x1b7'));
+    assert.ok(!plain.includes('\x1b[?69h'));
+    assert.ok(!plain.includes('\x1b[1;30r'));
+    assert.ok(!/\x1b\[1;\d+s/.test(plain));
+
+    const margins = await firstFrame('1');
+    assert.ok(margins.includes('\x1b[?69h\x1b[1;30r'));
+    assert.ok(/\x1b\[1;\d+s/.test(margins));
+  } finally {
+    if (previous === undefined) {
+      delete process.env.SSHX_DECSLRM;
+    } else {
+      process.env.SSHX_DECSLRM = previous;
+    }
+  }
+});
+
 test('SplitSession: redirected output disables sidebar polling and leaves hotkeys as input', async (context) => {
   const rawModes: boolean[] = [];
   const pauses = context.mock.fn();
